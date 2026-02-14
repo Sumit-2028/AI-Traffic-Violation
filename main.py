@@ -4,78 +4,77 @@ import easyocr
 import mysql.connector
 from ultralytics import YOLO
 import torch
+from datetime import datetime
 
 # --- CONFIGURATION ---
-VIDEO_SOURCE = 0 # Webcam
-# VIDEO_SOURCE = "traffic_video.mp4" # Use this for file
+VIDEO_SOURCE = 0          # Webcam. Change to "video.mp4" for file.
 CONFIDENCE_THRESHOLD = 0.5
+DB_PASSWORD = "password"  # <--- UPDATE THIS
 
-# --- CHECK GPU ---
+# --- SYSTEM CHECK ---
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
-print(f"🚀 Running on: {torch.cuda.get_device_name(0) if device == 'cuda' else 'CPU'}")
+print(f"\n[SYSTEM] 🚀 Hardware Accelerator: {torch.cuda.get_device_name(0) if device == 'cuda' else 'CPU'}")
 
-# --- DATABASE ---
-def log_violation(violation_list, plate_text, bike_id):
+# --- DATABASE LOGGING ---
+def log_to_db(violation_type, plate_text, bike_id, conf):
     try:
-        # Join multiple violations with " & " (e.g., "Triple Riding & No Helmet")
-        violation_str = " & ".join(violation_list)
-        
         db = mysql.connector.connect(
-            host="localhost", user="root", password="password", database="traffic_ai"
+            host="localhost", user="root", password=DB_PASSWORD, database="traffic_ai"
         )
         cursor = db.cursor()
         sql = "INSERT INTO violations (violation_type, plate_number, location, confidence) VALUES (%s, %s, %s, %s)"
-        val = (violation_str, plate_text, f"Bike_ID_{bike_id}", 0.99)
+        val = (violation_type, plate_text, f"Bike_ID_{bike_id}", float(conf))
         cursor.execute(sql, val)
         db.commit()
-        print(f"[💾 SAVED] {violation_str} | Plate: {plate_text}")
+        print(f"   └── [💾 DATABASE] Saved: {violation_type} | Plate: {plate_text}")
         db.close()
     except Exception as e:
-        print(f"[⚠️ DB ERROR] {e}")
+        print(f"   └── [❌ DB ERROR] {e}")
 
 # --- LOAD MODELS ---
-print("⏳ Loading Standard YOLOv8 (for Bikes/Persons)...")
+print("[SYSTEM] ⏳ Loading Traffic Model (YOLOv8)...")
 model_traffic = YOLO('yolov8n.pt') 
 model_traffic.to(device)
 
-print("⏳ Loading Helmet Model (Make sure you have helmet.pt)...")
-# Note: You must have a 'helmet.pt' file in your folder. 
-# If you don't have one yet, this line will fail. See instructions below.
+print("[SYSTEM] ⏳ Loading Helmet Model...")
 try:
-    model_helmet = YOLO('helmet.pt') 
+    model_helmet = YOLO('helmet.pt') # Ensure 'helmet.pt' is in the folder
     model_helmet.to(device)
     HAS_HELMET_MODEL = True
+    print("[SYSTEM] ✅ Helmet Model Loaded!")
 except:
-    print("⚠️ 'helmet.pt' not found! Skipping helmet detection.")
+    print("[SYSTEM] ⚠️ 'helmet.pt' not found. Skipping helmet checks.")
     HAS_HELMET_MODEL = False
 
-print("⏳ Loading OCR Engine...")
+print("[SYSTEM] ⏳ Loading OCR Engine...")
 reader = easyocr.Reader(['en'], gpu=True) 
 
-# --- HELMET CHECK FUNCTION ---
-def check_helmet(rider_img):
-    if not HAS_HELMET_MODEL:
-        return True # Assume wearing helmet if we can't check
-    
-    # Run the helmet model on just the rider's image (cropped)
-    results = model_helmet(rider_img, verbose=False)
+# --- HELPER: CHECK HELMET ---
+def is_wearing_helmet(rider_crop):
+    if not HAS_HELMET_MODEL: return True
+    # Run helmet model on the cropped rider image
+    results = model_helmet(rider_crop, verbose=False)
     for r in results:
         for box in r.boxes:
-            # You need to know your model's class IDs. 
-            # Usually: 0 = Helmet, 1 = No Helmet (Check your specific model)
-            cls = int(box.cls[0]) 
-            if cls == 1: # Assuming 1 is 'No Helmet'
+            cls = int(box.cls[0])
+            # ADJUST THIS based on your specific helmet model's classes
+            # Usually: 0 = Helmet, 1 = No Helmet (or Head)
+            if cls == 1: 
                 return False 
-    return True # Default to True if nothing detected
+    return True
 
 # --- MAIN LOOP ---
 cap = cv2.VideoCapture(VIDEO_SOURCE)
+cap.set(3, 1280)
+cap.set(4, 720)
+
+print(f"\n[SYSTEM] ✅ Camera Active. Press 'q' to exit.\n")
 
 while True:
     ret, frame = cap.read()
     if not ret: break
 
-    # 1. Detect Bikes & Persons
+    # 1. Detect Traffic (Bikes & Persons)
     results = model_traffic.track(frame, persist=True, verbose=False, classes=[0, 3])
     
     bikes = []
@@ -87,93 +86,86 @@ while True:
             x1, y1, x2, y2 = map(int, box.xyxy[0])
             id = int(box.id[0]) if box.id is not None else -1
             cls = int(box.cls[0])
+            conf = box.conf[0]
 
-            if cls == 3: # Motorcycle
+            if cls == 3 and conf > 0.5: # Motorcycle
                 bikes.append({'box': [x1, y1, x2, y2], 'id': id})
-            elif cls == 0: # Person
+            elif cls == 0 and conf > 0.5: # Person
                 persons.append([x1, y1, x2, y2])
 
-    # 2. Analyze Each Bike
+    # 2. Logic Per Bike
+    if len(bikes) > 0:
+        print(f"--- Frame {datetime.now().strftime('%H:%M:%S')} ---")
+
     for bike in bikes:
         bx1, by1, bx2, by2 = bike['box']
-        bike_id = bike['id']
+        bid = bike['id']
         
-        # Identify Riders on this Bike
+        # A. Find Riders on this Bike
         riders = []
         for p in persons:
             px1, py1, px2, py2 = p
             p_center_x = (px1 + px2) // 2
             p_center_y = (py1 + py2) // 2
             
-            # If person center is inside bike box
+            # Check if person center is inside bike box
             if bx1 < p_center_x < bx2 and by1 < p_center_y < by2:
                 riders.append(p)
-                # Draw Green Box on Riders
-                cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 255, 0), 2)
+                cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 255, 0), 2) # Green Rider Box
 
         rider_count = len(riders)
         violations = []
 
-        # --- LOGIC STEP 1: Check Helmet for EACH Rider ---
+        # B. Check Helmets (Only if riders exist)
         helmet_violation = False
         if rider_count > 0:
             for rider in riders:
                 rx1, ry1, rx2, ry2 = rider
-                # Crop the rider to check for helmet
                 rider_img = frame[ry1:ry2, rx1:rx2]
                 if rider_img.size > 0:
-                    wearing_helmet = check_helmet(rider_img)
-                    if not wearing_helmet:
+                    if not is_wearing_helmet(rider_img):
                         helmet_violation = True
-                        # Draw Red Box on Head
-                        cv2.rectangle(frame, (rx1, ry1), (rx2, ry1+50), (0, 0, 255), 2)
+                        cv2.rectangle(frame, (rx1, ry1), (rx2, ry1+30), (0, 0, 255), 2) # Red Head Box
 
-        # --- LOGIC STEP 2: Build Violation List ---
-        
-        # Rule A: Triple Riding
+        # C. Build Violation List
         if rider_count > 2:
             violations.append("Triple Riding")
-        
-        # Rule B: No Helmet (Applied to everyone)
         if helmet_violation:
             violations.append("No Helmet")
 
-        # --- LOGIC STEP 3: Take Action ---
+        # D. Handle Status
         if len(violations) > 0:
             violation_text = " & ".join(violations)
+            status = f"VIOLATION ({violation_text})"
             color = (0, 0, 255) # Red
 
-            # Draw Box & Text
+            # Draw Alert
             cv2.rectangle(frame, (bx1, by1), (bx2, by2), color, 4)
-            cv2.putText(frame, f"VIOLATION: {violation_text}", (bx1, by1 - 10), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+            cv2.putText(frame, status, (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-            # OCR & Save
-            # (Only saving if we haven't saved this bike recently - simplified here)
-            bike_roi = frame[by1:by2, bx1:bx2]
+            print(f" > Bike {bid}: {status}")
+
+            # E. OCR & Save (Only on Violation)
+            # Crop lower half of bike for plate
+            plate_roi = frame[by1:by2, bx1:bx2] 
             try:
-                ocr_out = reader.readtext(bike_roi)
+                ocr_out = reader.readtext(plate_roi)
                 for (bbox, text, prob) in ocr_out:
                     if prob > 0.4:
                         clean_text = ''.join(e for e in text if e.isalnum())
                         if len(clean_text) > 4:
-                            # Show Plate on Screen
-                            cv2.putText(frame, f"Plate: {clean_text}", (bx1, by2 + 30), 
-                                        cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
-                            
-                            print(f"🚨 FOUND VIOLATION: {violation_text} | Plate: {clean_text}")
-                            log_violation(violations, clean_text, bike_id)
+                            print(f"   └── [👁️ OCR] Found Plate: {clean_text}")
+                            cv2.putText(frame, f"Plate: {clean_text}", (bx1, by2 + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                            log_to_db(violation_text, clean_text, bid, prob)
             except:
                 pass
-        
         else:
-            # Safe Rider
-            cv2.putText(frame, f"Safe ({rider_count})", (bx1, by1 - 10), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+            print(f" > Bike {bid}: Safe ({rider_count} Riders)")
+            cv2.putText(frame, f"Safe: {rider_count}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-    cv2.imshow("Traffic AI", frame)
+    cv2.imshow("Traffic AI System", frame)
     if cv2.waitKey(1) & 0xFF == ord('q'):
         break
 
 cap.release()
-cv2.destroyAllWindows()
+cv2.destroyAllWindows() 
