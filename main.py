@@ -1,5 +1,4 @@
 import cv2
-import math
 import easyocr
 import mysql.connector
 from ultralytics import YOLO
@@ -9,7 +8,7 @@ from datetime import datetime
 # --- CONFIGURATION ---
 VIDEO_SOURCE = 0          # Webcam. Change to "video.mp4" for file.
 CONFIDENCE_THRESHOLD = 0.5
-DB_PASSWORD = "password"  # <--- UPDATE THIS
+DB_PASSWORD = "@Sumit2028"  # Database password
 
 # --- SYSTEM CHECK ---
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -42,8 +41,8 @@ try:
     model_helmet.to(device)
     HAS_HELMET_MODEL = True
     print("[SYSTEM] ✅ Helmet Model Loaded!")
-except:
-    print("[SYSTEM] ⚠️ 'helmet.pt' not found. Skipping helmet checks.")
+except Exception as e:
+    print(f"[SYSTEM] ⚠️ 'helmet.pt' not found. Skipping helmet checks. ({e})")
     HAS_HELMET_MODEL = False
 
 print("[SYSTEM] ⏳ Loading OCR Engine...")
@@ -146,8 +145,10 @@ while True:
             print(f" > Bike {bid}: {status}")
 
             # E. OCR & Save (Only on Violation)
-            # Crop lower half of bike for plate
-            plate_roi = frame[by1:by2, bx1:bx2] 
+            # Crop ONLY the bottom 50% of the bike for the plate to increase accuracy
+            bike_height = by2 - by1
+            plate_roi = frame[by1 + int(bike_height / 2):by2, bx1:bx2] 
+            
             try:
                 ocr_out = reader.readtext(plate_roi)
                 for (bbox, text, prob) in ocr_out:
@@ -164,8 +165,10 @@ while True:
             cv2.putText(frame, f"Safe: {rider_count}", (bx1, by1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
     cv2.imshow("Traffic AI System", frame)
+    
+    # Press 'q' to quit the video window
     if cv2.waitKey(1) & 0xFF == ord('q'):
         break
 
 cap.release()
-cv2.destroyAllWindows() 
+cv2.destroyAllWindows()
